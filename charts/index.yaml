@@ -3,10 +3,10 @@ entries:
   llm-gateway-apikey:
   - apiVersion: v2
     appVersion: 0.1.0
-    created: "2026-11-18T04:55:15.086002248Z"
+    created: "2026-12-02T05:13:41.013512938Z"
     description: API key authentication for Kubernetes-native LLM gateways via Istio
       ext_authz
-    digest: ced7ceb0c3f6c19ec46111f9a12b3c31268afac5b9c501c1201d82e6e224ef62
+    digest: 9952ca4eeffca7132efe82a5cee98960936da78c410f4d4c2453b0d18f3c723f
     keywords:
     - llm
     - gateway
@@ -24,10 +24,10 @@ entries:
   llm-gateway-azureauth:
   - apiVersion: v2
     appVersion: 0.1.0
-    created: "2026-11-18T04:55:15.086622126Z"
+    created: "2026-12-02T05:13:41.014196894Z"
     description: Azure Entra ID (RBAC) authentication for Kubernetes-native LLM gateways
       via Istio RequestAuthentication + ext_authz
-    digest: a0e4d05d28c65945a200ebd5d2af92c594e126e2e1a4ebcd6300423107084e8c
+    digest: e1fb0cd2e0137a5c49ba27a2df2faedc50e154d2a5023210a85ded29a7977362
     keywords:
     - llm
     - gateway
@@ -44,4 +44,4 @@ entries:
     urls:
     - https://kaito-project.github.io/llm-gateway-auth/charts/llm-gateway-azureauth-0.1.0.tgz
     version: 0.1.0
-generated: "2026-11-18T04:55:15.084897513Z"
+generated: "2026-12-02T05:13:41.012456852Z"
