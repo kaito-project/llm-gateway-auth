@@ -18,7 +18,7 @@ RUN GOOS=linux go build \
 # Microsoft Go's crypto backend requires CGO, producing a dynamically-linked
 # binary that needs glibc at runtime. The "minimal" distroless image strips
 # glibc, so we use "base" (which includes glibc + libssl).
-FROM mcr.microsoft.com/azurelinux/distroless/base:3.0@sha256:11ecd8f7cd1cad0e4fbb565ab98768f1a2ce35cb2730c867217baac011ae8645
+FROM mcr.microsoft.com/azurelinux/distroless/base:3.0@sha256:84b96d08965f8a5ecd638076e9dc2e3e11ba306b980a6ab8882dd8110b08170a
 COPY --from=builder /out/azure-authz /azure-authz
 USER 65532:65532
 EXPOSE 9001 9090
