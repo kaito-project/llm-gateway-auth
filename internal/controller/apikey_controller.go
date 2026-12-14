@@ -147,18 +147,37 @@ func (r *APIKeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		prefix = keyutil.DefaultPrefix
 	}
 
-	primaryExpiresAt, hasPrimaryStatus, statusErr := primaryExpiryFromStatus(&apiKey)
+	secretName := keyutil.SecretName
+	if apiKey.Status.SecretRef != nil && apiKey.Status.SecretRef.Name != "" {
+		secretName = apiKey.Status.SecretRef.Name
+	}
+
+	secret := &corev1.Secret{}
+	secretKey := types.NamespacedName{Namespace: apiKey.Namespace, Name: secretName}
+	secretErr := r.secretReader().Get(ctx, secretKey, secret)
+	if secretErr != nil && !apierrors.IsNotFound(secretErr) {
+		return ctrl.Result{}, secretErr
+	}
 	rotationDue := r.isRotationDue(&apiKey, now)
+	if secretErr == nil && hasExactAPIKeyControllerOwner(secret, &apiKey) {
+		state := readRotationState(secret, now)
+		if state != nil {
+			// Recover before checking expiry or corruption: status may still describe the outgoing key.
+			if err := r.recoverRotationStatus(ctx, &apiKey, secret, state, now); err != nil {
+				return ctrl.Result{}, err
+			}
+			if rotation := apiKey.Spec.Rotation; rotation != nil && rotation.RotateAt != nil {
+				rotateAt := normalizeLifecycleTime(rotation.RotateAt.Time)
+				rotationDue = !rotateAt.After(now) && rotateAt.After(state.RotateAt.Time)
+			}
+		}
+	}
+	primaryExpiresAt, hasPrimaryStatus, statusErr := primaryExpiryFromStatus(&apiKey)
 	if statusErr == nil && hasPrimaryStatus && primaryExpiresAt != nil && !now.Before(*primaryExpiresAt) {
 		rotateBeforeExpiry := rotationDue && !apiKey.Spec.Rotation.RotateAt.After(*primaryExpiresAt)
 		if !rotateBeforeExpiry {
 			return r.handleExpiry(ctx, &apiKey, primaryExpiresAt, now)
 		}
-	}
-
-	secretName := keyutil.SecretName
-	if apiKey.Status.SecretRef != nil && apiKey.Status.SecretRef.Name != "" {
-		secretName = apiKey.Status.SecretRef.Name
 	}
 
 	if apiKey.Status.SecretRef == nil || apiKey.Status.SecretRef.Name == "" {
@@ -172,12 +191,7 @@ func (r *APIKeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return r.replaceKeySecret(ctx, &apiKey, prefix, secretName, expiresAt, now, rotationDue)
 	}
 
-	secret := &corev1.Secret{}
-	secretKey := types.NamespacedName{Namespace: apiKey.Namespace, Name: secretName}
-	if err := r.Get(ctx, secretKey, secret); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, err
-		}
+	if apierrors.IsNotFound(secretErr) {
 		r.emitEventf(&apiKey, corev1.EventTypeWarning, eventReasonSecretMissing, "Secret %q was not found; API key material will be regenerated", secretName)
 		expiresAt, expiryErr := replacementPrimaryExpiry(&apiKey, now)
 		if expiryErr != nil {
@@ -254,7 +268,7 @@ func (r *APIKeyReconciler) updateStatusFromSnapshot(ctx context.Context, apiKey 
 
 func (r *APIKeyReconciler) updateSecretWithRetry(ctx context.Context, secret *corev1.Secret, apiKey *v1alpha1.APIKey, mutate func(*corev1.Secret) (bool, error)) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		if err := r.Get(ctx, types.NamespacedName{Namespace: secret.Namespace, Name: secret.Name}, secret); err != nil {
+		if err := r.secretReader().Get(ctx, types.NamespacedName{Namespace: secret.Namespace, Name: secret.Name}, secret); err != nil {
 			return err
 		}
 		if !hasExactAPIKeyControllerOwner(secret, apiKey) {
@@ -450,6 +464,7 @@ func (r *APIKeyReconciler) replaceKeySecret(
 			}
 			s.Data[keyutil.SecretKey] = data[keyutil.SecretKey]
 			s.Data[keyutil.SecondarySecretKey] = data[keyutil.SecondarySecretKey]
+			delete(s.Annotations, rotationStateAnnotation)
 			return true, nil
 		}); err != nil {
 			r.emitEventfWithAction(apiKey, corev1.EventTypeWarning, eventReasonSecretWriteFailed, eventActionUpdateSecret, "Failed to update existing Secret %q", secretName)
@@ -609,6 +624,15 @@ func (r *APIKeyReconciler) handleRotation(ctx context.Context, apiKey *v1alpha1.
 
 	oldPrimaryKeyID := apiKey.Status.Primary.KeyID
 	secondaryExpiresAt := capDeadline(now.Add(r.gracePeriod(apiKey)), oldPrimaryExpiresAt, newExpiresAt)
+	state := &rotationState{
+		Primary:   &v1alpha1.KeyStatus{KeyID: result.KeyID},
+		Secondary: &v1alpha1.KeyStatus{KeyID: oldPrimaryKeyID, ExpiresAt: &metav1.Time{Time: secondaryExpiresAt}},
+		RotateAt:  metav1.NewTime(normalizeLifecycleTime(apiKey.Spec.Rotation.RotateAt.Time)),
+		RotatedAt: metav1.NewTime(now),
+	}
+	if newExpiresAt != nil {
+		state.Primary.ExpiresAt = &metav1.Time{Time: *newExpiresAt}
+	}
 	if err := r.updateSecretWithRetry(ctx, secret, apiKey, func(s *corev1.Secret) (bool, error) {
 		primaryKey := s.Data[keyutil.SecretKey]
 		if len(primaryKey) == 0 {
@@ -622,33 +646,13 @@ func (r *APIKeyReconciler) handleRotation(ctx context.Context, apiKey *v1alpha1.
 		}
 		s.Data[keyutil.SecondarySecretKey] = append([]byte(nil), primaryKey...)
 		s.Data[keyutil.SecretKey] = []byte(result.RawKey)
-		return true, nil
+		return true, state.writeToSecret(s)
 	}); err != nil {
 		r.emitEventfWithAction(apiKey, corev1.EventTypeWarning, eventReasonRotationFailed, eventActionRotateSecret, "Failed to update Secret %q with rotated API key material", secret.Name)
 		return ctrl.Result{}, fmt.Errorf("failed to update secret for rotation: %w", err)
 	}
 
-	metaNow := metav1.NewTime(now)
-	if err := r.updateStatusFromSnapshot(ctx, apiKey, func(obj *v1alpha1.APIKey) {
-		obj.Status.Primary = &v1alpha1.KeyStatus{KeyID: result.KeyID}
-		if newExpiresAt != nil {
-			obj.Status.Primary.ExpiresAt = &metav1.Time{Time: *newExpiresAt}
-		}
-		obj.Status.Secondary = &v1alpha1.KeyStatus{
-			KeyID:     oldPrimaryKeyID,
-			ExpiresAt: &metav1.Time{Time: secondaryExpiresAt},
-		}
-		obj.Status.Phase = v1alpha1.PhaseActive
-		obj.Status.LastSyncedAt = &metaNow
-		obj.Status.LastRotatedAt = &metaNow
-		meta.SetStatusCondition(&obj.Status.Conditions, metav1.Condition{
-			Type:               "Ready",
-			Status:             metav1.ConditionTrue,
-			Reason:             eventReasonRotated,
-			Message:            fmt.Sprintf("Key rotated, secondary key valid until %s", secondaryExpiresAt.Format(time.RFC3339)),
-			LastTransitionTime: metaNow,
-		})
-	}); err != nil {
+	if err := r.persistRotationStatus(ctx, apiKey, secret, state, now); err != nil {
 		r.emitEventfWithAction(apiKey, corev1.EventTypeWarning, eventReasonRotationFailed, eventActionPersistRotationStatus, "Failed to persist APIKey status after rotating Secret %q", secret.Name)
 		return ctrl.Result{}, err
 	}

@@ -441,7 +441,108 @@ func TestReconcile_StaleStatusAfterRotationPreservesKeys(t *testing.T) {
 	require.Equal(t, 1, staleReads, "the test must exercise a stale APIKey cache read")
 }
 
-func TestReconcile_PartialRotationWriteRekeysAndAcknowledgesSchedule(t *testing.T) {
+func TestReconcile_RotationStatusFailureRecoversCommittedKeys(t *testing.T) {
+	now := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
+	for _, delay := range []time.Duration{time.Minute, 15 * time.Minute, 3 * time.Hour} {
+		t.Run(delay.String(), func(t *testing.T) {
+			oldExpiry := now.Add(10 * time.Minute)
+			apiKey, secret := coherentObjects(now, "sk-old", &oldExpiry)
+			apiKey.Spec.ExpiresIn = "2h"
+			apiKey.Spec.Rotation = &v1alpha1.RotationSpec{
+				RotateAt:    &metav1.Time{Time: now.Add(-time.Minute)},
+				GracePeriod: "30m",
+			}
+			statusFailed := false
+			c := fake.NewClientBuilder().
+				WithScheme(setupScheme()).
+				WithObjects(apiKey, secret).
+				WithStatusSubresource(&v1alpha1.APIKey{}).
+				WithInterceptorFuncs(interceptor.Funcs{
+					SubResourceUpdate: func(ctx context.Context, delegate client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+						if name == "status" && !statusFailed {
+							statusFailed = true
+							var committed corev1.Secret
+							require.NoError(t, delegate.Get(ctx, client.ObjectKeyFromObject(secret), &committed))
+							require.NotEmpty(t, committed.Annotations[rotationStateAnnotation])
+							require.Equal(t, "sk-old", string(committed.Data[keyutil.SecondarySecretKey]))
+							return assert.AnError
+						}
+						return delegate.SubResource(name).Update(ctx, obj, opts...)
+					},
+				}).
+				Build()
+			r := &APIKeyReconciler{Client: c, APIReader: c, Clock: clocktesting.NewFakeClock(now)}
+			_, err := r.Reconcile(context.Background(), reconcileRequest())
+			require.ErrorIs(t, err, assert.AnError)
+			require.True(t, statusFailed)
+			var committed corev1.Secret
+			require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(secret), &committed))
+			committedPrimary := string(committed.Data[keyutil.SecretKey])
+			require.NotEqual(t, "sk-old", committedPrimary)
+
+			// A new controller instance has only the durable Secret, not the failed write's snapshot.
+			restarted := &APIKeyReconciler{Client: c, APIReader: c, Clock: clocktesting.NewFakeClock(now.Add(delay))}
+			_, err = restarted.Reconcile(context.Background(), reconcileRequest())
+			require.NoError(t, err)
+			var recovered v1alpha1.APIKey
+			require.NoError(t, c.Get(context.Background(), reconcileRequest().NamespacedName, &recovered))
+			require.NotNil(t, recovered.Status.Primary)
+			assert.Equal(t, operatorKeyID(committedPrimary), recovered.Status.Primary.KeyID)
+			require.NotNil(t, recovered.Status.Primary.ExpiresAt)
+			assertSameTime(t, now.Add(2*time.Hour), recovered.Status.Primary.ExpiresAt.Time)
+			require.NotNil(t, recovered.Status.LastRotatedAt)
+			assertSameTime(t, now, recovered.Status.LastRotatedAt.Time)
+
+			var current corev1.Secret
+			err = c.Get(context.Background(), client.ObjectKeyFromObject(secret), &current)
+			if delay >= 2*time.Hour {
+				assert.True(t, apierrors.IsNotFound(err))
+				assert.Equal(t, v1alpha1.PhaseExpired, recovered.Status.Phase)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, committedPrimary, string(current.Data[keyutil.SecretKey]))
+			assert.Equal(t, v1alpha1.PhaseActive, recovered.Status.Phase)
+			if delay < 10*time.Minute {
+				assert.Equal(t, "sk-old", string(current.Data[keyutil.SecondarySecretKey]))
+				require.NotNil(t, recovered.Status.Secondary)
+				require.NotNil(t, recovered.Status.Secondary.ExpiresAt)
+				assertSameTime(t, oldExpiry, recovered.Status.Secondary.ExpiresAt.Time)
+			} else {
+				assert.Empty(t, current.Data[keyutil.SecondarySecretKey])
+				assert.Nil(t, recovered.Status.Secondary)
+			}
+		})
+	}
+}
+
+func TestReconcile_RotationMarkerDoesNotHideCorruptKeyMaterial(t *testing.T) {
+	now := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
+	apiKey, secret := coherentObjects(now, "sk-old", nil)
+	apiKey.Spec.Rotation = &v1alpha1.RotationSpec{
+		RotateAt: &metav1.Time{Time: now.Add(-time.Minute)},
+	}
+	r, c := newTestReconciler(now, apiKey, secret)
+	_, err := r.Reconcile(context.Background(), reconcileRequest())
+	require.NoError(t, err)
+	var corrupted corev1.Secret
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(secret), &corrupted))
+	require.NotEmpty(t, corrupted.Annotations[rotationStateAnnotation])
+	corrupted.Data[keyutil.SecretKey] = []byte("sk-corrupt")
+	require.NoError(t, c.Update(context.Background(), &corrupted))
+
+	_, err = r.Reconcile(context.Background(), reconcileRequest())
+	require.NoError(t, err)
+	var replaced corev1.Secret
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(secret), &replaced))
+	assert.NotEqual(t, "sk-corrupt", string(replaced.Data[keyutil.SecretKey]))
+	assert.NotContains(t, replaced.Annotations, rotationStateAnnotation)
+	var updated v1alpha1.APIKey
+	require.NoError(t, c.Get(context.Background(), reconcileRequest().NamespacedName, &updated))
+	assert.Equal(t, operatorKeyID(string(replaced.Data[keyutil.SecretKey])), updated.Status.Primary.KeyID)
+}
+
+func TestReconcile_LegacyPartialRotationWithoutMarkerRekeysAndAcknowledgesSchedule(t *testing.T) {
 	now := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
 	apiKey, secret := coherentObjects(now, "sk-old", nil)
 	apiKey.Spec.Rotation = &v1alpha1.RotationSpec{
@@ -742,6 +843,8 @@ func TestReconcile_RotationStatusConflictUsesLatestSpecOnRecovery(t *testing.T) 
 	var recovered corev1.Secret
 	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(secret), &recovered))
 	assert.NotEqual(t, firstReplacement, string(recovered.Data[keyutil.SecretKey]))
+	assert.Equal(t, firstReplacement, string(recovered.Data[keyutil.SecondarySecretKey]),
+		"the newer rotation request must preserve the first committed replacement")
 	assert.Equal(t, updated.Status.Primary.KeyID, operatorKeyID(string(recovered.Data[keyutil.SecretKey])))
 }
 
