@@ -80,7 +80,7 @@ authz:
   requestTimeout: 5s
   cache:
     size: 1024
-    ttl: 5m
+    ttl: 3m
 
 # ── Azure / Entra ID ──────────────────────────────────────────────────────────
 azure:
