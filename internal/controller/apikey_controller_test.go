@@ -377,6 +377,70 @@ func TestReconcile_PrimaryMismatchGeneratesFreshCoherentPair(t *testing.T) {
 	assert.Equal(t, operatorKeyID(string(updatedSecret.Data[keyutil.SecondarySecretKey])), updated.Status.Secondary.KeyID)
 }
 
+func TestReconcile_StaleStatusAfterRotationPreservesKeys(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
+	apiKey, secret := coherentObjects(now, "sk-old", nil)
+	apiKey.Spec.Rotation = &v1alpha1.RotationSpec{
+		RotateAt:    &metav1.Time{Time: now.Add(-time.Minute)},
+		GracePeriod: "30m",
+	}
+	storage := fake.NewClientBuilder().
+		WithScheme(setupScheme()).
+		WithObjects(apiKey, secret).
+		WithStatusSubresource(&v1alpha1.APIKey{}).
+		Build()
+	r := &APIKeyReconciler{APIReader: storage, Clock: clocktesting.NewFakeClock(now)}
+	var stale v1alpha1.APIKey
+	require.NoError(t, storage.Get(ctx, reconcileRequest().NamespacedName, &stale))
+
+	staleReads := 0
+	serveStale := false
+	r.Client = interceptor.NewClient(storage, interceptor.Funcs{
+		Get: func(ctx context.Context, delegate client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if cached, ok := obj.(*v1alpha1.APIKey); ok && key == reconcileRequest().NamespacedName && serveStale {
+				serveStale = false
+				staleReads++
+				stale.DeepCopyInto(cached)
+				return nil
+			}
+			return delegate.Get(ctx, key, obj, opts...)
+		},
+	})
+
+	_, err := r.Reconcile(ctx, reconcileRequest())
+	require.NoError(t, err)
+	var rotated corev1.Secret
+	require.NoError(t, storage.Get(ctx, client.ObjectKeyFromObject(secret), &rotated))
+	rotatedPrimaryID := operatorKeyID(string(rotated.Data[keyutil.SecretKey]))
+	require.NotEqual(t, operatorKeyID("sk-old"), rotatedPrimaryID)
+	require.Equal(t, "sk-old", string(rotated.Data[keyutil.SecondarySecretKey]))
+
+	var completed v1alpha1.APIKey
+	require.NoError(t, storage.Get(ctx, reconcileRequest().NamespacedName, &completed))
+	require.NotNil(t, completed.Status.LastRotatedAt)
+	require.Equal(t, rotatedPrimaryID, completed.Status.Primary.KeyID)
+
+	for _, observation := range []string{"stale status", "cache caught up"} {
+		t.Run(observation, func(t *testing.T) {
+			// Only the APIKey cache lags; Secret reads and the APIReader stay current.
+			serveStale = observation == "stale status"
+			_, err := r.Reconcile(ctx, reconcileRequest())
+			if err != nil {
+				require.True(t, apierrors.IsConflict(err), "unexpected reconcile error: %v", err)
+			}
+
+			var observed corev1.Secret
+			require.NoError(t, storage.Get(ctx, client.ObjectKeyFromObject(secret), &observed))
+			assert.Equal(t, rotatedPrimaryID, operatorKeyID(string(observed.Data[keyutil.SecretKey])),
+				"reconciling the same rotation must not generate another primary")
+			assert.Equal(t, operatorKeyID("sk-old"), operatorKeyID(string(observed.Data[keyutil.SecondarySecretKey])),
+				"the pre-rotation primary must remain usable during the grace period")
+		})
+	}
+	require.Equal(t, 1, staleReads, "the test must exercise a stale APIKey cache read")
+}
+
 func TestReconcile_PartialRotationWriteRekeysAndAcknowledgesSchedule(t *testing.T) {
 	now := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
 	apiKey, secret := coherentObjects(now, "sk-old", nil)

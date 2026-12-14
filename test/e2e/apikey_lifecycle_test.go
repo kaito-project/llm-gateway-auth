@@ -109,12 +109,16 @@ func TestAPIKeyLifecycle(t *testing.T) {
 }
 
 func TestAPIKeyRotation(t *testing.T) {
+	authzClient := setupAuthzClient(t)
 	testNS := createNamespace(t, "e2e-rotate")
 	apiKey := createAPIKey(t, testNS, "720h")
 
 	// Wait for the initial key to become Active.
-	waitForAPIKeyPhase(t, testNS, apiKeyName, v1alpha1.PhaseActive, defaultTimeout)
-	waitForSecret(t, testNS, apiKeySecret, defaultTimeout)
+	initialKey := waitForAPIKeyPhase(t, testNS, apiKeyName, v1alpha1.PhaseActive, defaultTimeout)
+	require.NotNil(t, initialKey.Status.Primary)
+	initialSecret := waitForSecret(t, testNS, apiKeySecret, defaultTimeout)
+	previousPrimary := string(initialSecret.Data["apiKey"])
+	require.NotEmpty(t, previousPrimary)
 
 	// Trigger rotation by setting rotateAt to the past with a short grace period.
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -132,8 +136,12 @@ func TestAPIKeyRotation(t *testing.T) {
 
 	// Wait for rotation to complete (status.Secondary is set).
 	rotatedKey := waitForAPIKeyRotation(t, testNS, apiKeyName, defaultTimeout)
-	assert.NotNil(t, rotatedKey.Status.Primary)
-	assert.NotNil(t, rotatedKey.Status.Secondary)
+	require.NotNil(t, rotatedKey.Status.Primary)
+	require.NotNil(t, rotatedKey.Status.Secondary)
+	assert.NotEqual(t, initialKey.Status.Primary.KeyID, rotatedKey.Status.Primary.KeyID,
+		"rotation must replace the primary key")
+	assert.Equal(t, initialKey.Status.Primary.KeyID, rotatedKey.Status.Secondary.KeyID,
+		"rotation must promote the previous primary to secondary")
 	assert.NotEqual(t, rotatedKey.Status.Primary.KeyID, rotatedKey.Status.Secondary.KeyID,
 		"primary and secondary keyIDs should differ after rotation")
 	t.Logf("Rotation complete: newKeyID=%s secondaryKeyID=%s",
@@ -146,14 +154,20 @@ func TestAPIKeyRotation(t *testing.T) {
 	require.NoError(t, k8sClient.Get(ctx, client.ObjectKey{Namespace: testNS, Name: apiKeySecret}, &rotatedSec))
 	newKey := string(rotatedSec.Data["apiKey"])
 	secondaryKey := string(rotatedSec.Data["secondaryApiKey"])
-	assert.NotEmpty(t, newKey)
-	assert.NotEmpty(t, secondaryKey)
-	assert.NotEqual(t, newKey, secondaryKey, "new and secondary keys should differ")
-	t.Logf("New key: %s... Secondary key: %s...", newKey[:6], secondaryKey[:6])
+	require.NotEmpty(t, newKey)
+	require.True(t, newKey != previousPrimary, "rotation must change the primary key")
+	require.True(t, secondaryKey == previousPrimary, "secondary must retain the pre-rotation primary")
 
-	// Port-forward to authz and verify both keys work during grace period.
-	authzClient := setupAuthzClient(t)
-	time.Sleep(indexSyncWait)
+	// Observe key stability while the authz index catches up, including the operator's 1s requeue.
+	for deadline := time.Now().Add(indexSyncWait); time.Now().Before(deadline); {
+		var observed corev1.Secret
+		require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(&rotatedSec), &observed))
+		require.True(t, string(observed.Data["apiKey"]) == newKey,
+			"primary changed again without another rotation request")
+		require.True(t, string(observed.Data["secondaryApiKey"]) == previousPrimary,
+			"the pre-rotation primary was lost during the grace period")
+		time.Sleep(pollInterval)
+	}
 	host := namespaceHost(testNS)
 
 	t.Run("allow_new_key", func(t *testing.T) {
@@ -161,7 +175,7 @@ func TestAPIKeyRotation(t *testing.T) {
 	})
 
 	t.Run("allow_previous_key_during_grace_period", func(t *testing.T) {
-		assertAllowed(t, authzClient, makeCheckRequest(host, "Bearer "+secondaryKey, "/v1/chat/completions"))
+		assertAllowed(t, authzClient, makeCheckRequest(host, "Bearer "+previousPrimary, "/v1/chat/completions"))
 	})
 
 	t.Run("deny_bogus_key_after_rotation", func(t *testing.T) {
