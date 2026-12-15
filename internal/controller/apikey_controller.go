@@ -166,10 +166,17 @@ func (r *APIKeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			if err := r.recoverRotationStatus(ctx, &apiKey, secret, state, now); err != nil {
 				return ctrl.Result{}, err
 			}
-			if rotation := apiKey.Spec.Rotation; rotation != nil && rotation.RotateAt != nil {
+			rotationDue = r.isRotationDue(&apiKey, now)
+			if rotation := apiKey.Spec.Rotation; state.RotateAt != nil && rotation != nil && rotation.RotateAt != nil {
+				// A rotateAt newer than the one this rotation served is a new request.
 				rotateAt := normalizeLifecycleTime(rotation.RotateAt.Time)
 				rotationDue = !rotateAt.After(now) && rotateAt.After(state.RotateAt.Time)
 			}
+		} else if current, err := r.statusIsCurrent(ctx, &apiKey); err != nil {
+			return ctrl.Result{}, err
+		} else if !current {
+			// Unmarked or incoherent Secret: decide only from live status.
+			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
 	}
 	primaryExpiresAt, hasPrimaryStatus, statusErr := primaryExpiryFromStatus(&apiKey)
@@ -437,6 +444,20 @@ func (r *APIKeyReconciler) replaceKeySecret(
 		Type: corev1.SecretTypeOpaque,
 		Data: data,
 	}
+	state := &rotationState{
+		Primary:   &v1alpha1.KeyStatus{KeyID: primary.KeyID},
+		Secondary: &v1alpha1.KeyStatus{KeyID: secondary.KeyID, ExpiresAt: &metav1.Time{Time: secondaryExpiresAt}},
+	}
+	if primaryExpiresAt != nil {
+		state.Primary.ExpiresAt = &metav1.Time{Time: normalizeLifecycleTime(*primaryExpiresAt)}
+	}
+	if acknowledgeRotation {
+		state.RotatedAt = &metav1.Time{Time: now}
+		state.RotateAt = &metav1.Time{Time: normalizeLifecycleTime(apiKey.Spec.Rotation.RotateAt.Time)}
+	}
+	if err := state.writeToSecret(secret); err != nil {
+		return ctrl.Result{}, err
+	}
 	if err := r.Create(ctx, secret); err != nil {
 		if !apierrors.IsAlreadyExists(err) {
 			r.emitEventfWithAction(apiKey, corev1.EventTypeWarning, eventReasonSecretWriteFailed, eventActionCreateSecret, "Failed to create Secret %q", secretName)
@@ -464,8 +485,7 @@ func (r *APIKeyReconciler) replaceKeySecret(
 			}
 			s.Data[keyutil.SecretKey] = data[keyutil.SecretKey]
 			s.Data[keyutil.SecondarySecretKey] = data[keyutil.SecondarySecretKey]
-			delete(s.Annotations, rotationStateAnnotation)
-			return true, nil
+			return true, state.writeToSecret(s)
 		}); err != nil {
 			r.emitEventfWithAction(apiKey, corev1.EventTypeWarning, eventReasonSecretWriteFailed, eventActionUpdateSecret, "Failed to update existing Secret %q", secretName)
 			return ctrl.Result{}, err
@@ -627,8 +647,8 @@ func (r *APIKeyReconciler) handleRotation(ctx context.Context, apiKey *v1alpha1.
 	state := &rotationState{
 		Primary:   &v1alpha1.KeyStatus{KeyID: result.KeyID},
 		Secondary: &v1alpha1.KeyStatus{KeyID: oldPrimaryKeyID, ExpiresAt: &metav1.Time{Time: secondaryExpiresAt}},
-		RotateAt:  metav1.NewTime(normalizeLifecycleTime(apiKey.Spec.Rotation.RotateAt.Time)),
-		RotatedAt: metav1.NewTime(now),
+		RotateAt:  &metav1.Time{Time: normalizeLifecycleTime(apiKey.Spec.Rotation.RotateAt.Time)},
+		RotatedAt: &metav1.Time{Time: now},
 	}
 	if newExpiresAt != nil {
 		state.Primary.ExpiresAt = &metav1.Time{Time: *newExpiresAt}

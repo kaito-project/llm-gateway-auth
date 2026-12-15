@@ -377,6 +377,144 @@ func TestReconcile_PrimaryMismatchGeneratesFreshCoherentPair(t *testing.T) {
 	assert.Equal(t, operatorKeyID(string(updatedSecret.Data[keyutil.SecondarySecretKey])), updated.Status.Secondary.KeyID)
 }
 
+func TestReconcile_StaleStatusAfterCreateThenRotate(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
+	apiKey := &v1alpha1.APIKey{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              keyutil.SingletonName,
+			Namespace:         "team-alpha",
+			UID:               types.UID("apikey-uid"),
+			Finalizers:        []string{finalizerName},
+			CreationTimestamp: metav1.NewTime(now),
+		},
+		Spec: v1alpha1.APIKeySpec{Prefix: "sk-"},
+	}
+	storage := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(apiKey).
+		WithStatusSubresource(&v1alpha1.APIKey{}).Build()
+	var stale v1alpha1.APIKey
+	require.NoError(t, storage.Get(ctx, reconcileRequest().NamespacedName, &stale))
+	serveStale := false
+	r := &APIKeyReconciler{APIReader: storage, Clock: clocktesting.NewFakeClock(now)}
+	r.Client = interceptor.NewClient(storage, interceptor.Funcs{
+		Get: func(ctx context.Context, delegate client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if cached, ok := obj.(*v1alpha1.APIKey); ok && serveStale {
+				serveStale = false
+				stale.DeepCopyInto(cached)
+				return nil
+			}
+			return delegate.Get(ctx, key, obj, opts...)
+		},
+	})
+	secretKey := client.ObjectKey{Namespace: apiKey.Namespace, Name: keyutil.SecretName}
+	var secret corev1.Secret
+	_, err := r.Reconcile(ctx, reconcileRequest())
+	require.NoError(t, err)
+	require.NoError(t, storage.Get(ctx, secretKey, &secret))
+	primary := string(secret.Data[keyutil.SecretKey])
+
+	serveStale = true
+	_, err = r.Reconcile(ctx, reconcileRequest())
+	require.True(t, apierrors.IsConflict(err), "stale status update must conflict: %v", err)
+	require.False(t, serveStale, "must exercise the stale APIKey cache read")
+	require.NoError(t, storage.Get(ctx, secretKey, &secret))
+	assert.Equal(t, primary, string(secret.Data[keyutil.SecretKey]))
+
+	var current v1alpha1.APIKey
+	require.NoError(t, storage.Get(ctx, reconcileRequest().NamespacedName, &current))
+	assert.Nil(t, current.Status.LastRotatedAt, "creation is not a rotation")
+	current.Spec.Rotation = &v1alpha1.RotationSpec{
+		RotateAt: &metav1.Time{Time: now}, GracePeriod: "30m",
+	}
+	require.NoError(t, storage.Update(ctx, &current))
+	_, err = r.Reconcile(ctx, reconcileRequest())
+	require.NoError(t, err)
+	require.NoError(t, storage.Get(ctx, secretKey, &secret))
+	assert.NotEqual(t, primary, string(secret.Data[keyutil.SecretKey]))
+	assert.Equal(t, primary, string(secret.Data[keyutil.SecondarySecretKey]),
+		"rotation must preserve the primary clients were using")
+	require.NoError(t, storage.Get(ctx, reconcileRequest().NamespacedName, &current))
+	require.NotNil(t, current.Status.LastRotatedAt)
+	assertSameTime(t, now, current.Status.LastRotatedAt.Time)
+}
+
+func TestReconcile_StaleStatusAfterReplace(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
+	apiKey, secret := coherentObjects(now, "sk-old", nil)
+	secret.Data[keyutil.SecretKey] = []byte("sk-corrupt")
+	storage := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(apiKey, secret).
+		WithStatusSubresource(&v1alpha1.APIKey{}).Build()
+	var stale v1alpha1.APIKey
+	require.NoError(t, storage.Get(ctx, reconcileRequest().NamespacedName, &stale))
+	serveStale := false
+	r := &APIKeyReconciler{APIReader: storage, Clock: clocktesting.NewFakeClock(now)}
+	r.Client = interceptor.NewClient(storage, interceptor.Funcs{
+		Get: func(ctx context.Context, delegate client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if cached, ok := obj.(*v1alpha1.APIKey); ok && serveStale {
+				serveStale = false
+				stale.DeepCopyInto(cached)
+				return nil
+			}
+			return delegate.Get(ctx, key, obj, opts...)
+		},
+	})
+	_, err := r.Reconcile(ctx, reconcileRequest())
+	require.NoError(t, err)
+	var replacement corev1.Secret
+	require.NoError(t, storage.Get(ctx, client.ObjectKeyFromObject(secret), &replacement))
+	require.NotEqual(t, "sk-corrupt", string(replacement.Data[keyutil.SecretKey]))
+	primary := string(replacement.Data[keyutil.SecretKey])
+	secondary := string(replacement.Data[keyutil.SecondarySecretKey])
+
+	for _, observation := range []string{"stale status", "cache caught up"} {
+		t.Run(observation, func(t *testing.T) {
+			serveStale = observation == "stale status"
+			_, err := r.Reconcile(ctx, reconcileRequest())
+			if observation == "stale status" {
+				require.True(t, apierrors.IsConflict(err), "stale status update must conflict: %v", err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.False(t, serveStale, "must exercise the stale APIKey cache read")
+			require.NoError(t, storage.Get(ctx, client.ObjectKeyFromObject(secret), &replacement))
+			assert.Equal(t, primary, string(replacement.Data[keyutil.SecretKey]))
+			assert.Equal(t, secondary, string(replacement.Data[keyutil.SecondarySecretKey]))
+		})
+	}
+}
+
+func TestReconcile_StaleStatusWithUnmarkedSecret(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
+	apiKey, secret := coherentObjects(now, "sk-new", nil)
+	storage := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(apiKey, secret).
+		WithStatusSubresource(&v1alpha1.APIKey{}).Build()
+	var stale v1alpha1.APIKey
+	require.NoError(t, storage.Get(ctx, reconcileRequest().NamespacedName, &stale))
+	var live v1alpha1.APIKey
+	stale.DeepCopyInto(&live)
+	live.Labels = map[string]string{"bump": "1"}
+	require.NoError(t, storage.Update(ctx, &live))
+	stale.Status.Primary.KeyID = operatorKeyID("sk-old")
+	r := &APIKeyReconciler{APIReader: storage, Clock: clocktesting.NewFakeClock(now)}
+	r.Client = interceptor.NewClient(storage, interceptor.Funcs{
+		Get: func(ctx context.Context, delegate client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if cached, ok := obj.(*v1alpha1.APIKey); ok {
+				stale.DeepCopyInto(cached)
+				return nil
+			}
+			return delegate.Get(ctx, key, obj, opts...)
+		},
+	})
+	result, err := r.Reconcile(ctx, reconcileRequest())
+	require.NoError(t, err)
+	assert.Equal(t, time.Second, result.RequeueAfter)
+	var observed corev1.Secret
+	require.NoError(t, storage.Get(ctx, client.ObjectKeyFromObject(secret), &observed))
+	assert.Equal(t, secret.Data, observed.Data, "stale status must not regenerate an unmarked Secret")
+}
+
 func TestReconcile_StaleStatusAfterRotationPreservesKeys(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
@@ -536,7 +674,7 @@ func TestReconcile_RotationMarkerDoesNotHideCorruptKeyMaterial(t *testing.T) {
 	var replaced corev1.Secret
 	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(secret), &replaced))
 	assert.NotEqual(t, "sk-corrupt", string(replaced.Data[keyutil.SecretKey]))
-	assert.NotContains(t, replaced.Annotations, rotationStateAnnotation)
+	require.NotNil(t, readRotationState(&replaced, now), "marker must describe the replacement keys")
 	var updated v1alpha1.APIKey
 	require.NoError(t, c.Get(context.Background(), reconcileRequest().NamespacedName, &updated))
 	assert.Equal(t, operatorKeyID(string(replaced.Data[keyutil.SecretKey])), updated.Status.Primary.KeyID)

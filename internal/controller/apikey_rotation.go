@@ -34,8 +34,8 @@ const rotationStateAnnotation = "kaito.sh/rotation-state"
 type rotationState struct {
 	Primary   *v1alpha1.KeyStatus `json:"primary"`
 	Secondary *v1alpha1.KeyStatus `json:"secondary"`
-	RotateAt  metav1.Time         `json:"rotateAt"`
-	RotatedAt metav1.Time         `json:"rotatedAt"`
+	RotateAt  *metav1.Time        `json:"rotateAt,omitempty"`
+	RotatedAt *metav1.Time        `json:"rotatedAt,omitempty"`
 }
 
 func (r *APIKeyReconciler) secretReader() client.Reader {
@@ -63,7 +63,7 @@ func readRotationState(secret *corev1.Secret, now time.Time) *rotationState {
 		return nil
 	}
 	if state.Primary == nil || state.Secondary == nil || state.Secondary.ExpiresAt == nil ||
-		state.Secondary.ExpiresAt.IsZero() || state.RotateAt.IsZero() || state.RotatedAt.IsZero() ||
+		state.Secondary.ExpiresAt.IsZero() ||
 		(state.Primary.ExpiresAt != nil && state.Primary.ExpiresAt.IsZero()) {
 		return nil
 	}
@@ -84,13 +84,17 @@ func (r *APIKeyReconciler) recoverRotationStatus(ctx context.Context, apiKey *v1
 	if equality.Semantic.DeepEqual(apiKey.Status.Primary, state.Primary) &&
 		equality.Semantic.DeepEqual(apiKey.Status.Secondary, state.Secondary) &&
 		apiKey.Status.SecretRef != nil && apiKey.Status.SecretRef.Name == secret.Name &&
-		apiKey.Status.LastRotatedAt != nil && apiKey.Status.LastRotatedAt.Equal(&state.RotatedAt) {
+		(state.RotatedAt == nil || apiKey.Status.LastRotatedAt.Equal(state.RotatedAt)) {
 		return nil
 	}
 	if err := r.persistRotationStatus(ctx, apiKey, secret, state, now); err != nil {
 		return err
 	}
-	r.emitEvent(apiKey, corev1.EventTypeNormal, eventReasonRotated, "Recovered committed key rotation from Secret")
+	if state.RotatedAt != nil {
+		r.emitEvent(apiKey, corev1.EventTypeNormal, eventReasonRotated, "Recovered committed key rotation from Secret")
+	} else {
+		r.emitEvent(apiKey, corev1.EventTypeNormal, "Synced", "Recovered committed key state from Secret")
+	}
 	return nil
 }
 
@@ -99,15 +103,31 @@ func (r *APIKeyReconciler) persistRotationStatus(ctx context.Context, apiKey *v1
 		obj.Status.SecretRef = &v1alpha1.SecretReference{Name: secret.Name}
 		obj.Status.Primary = state.Primary.DeepCopy()
 		obj.Status.Secondary = state.Secondary.DeepCopy()
-		obj.Status.LastRotatedAt = state.RotatedAt.DeepCopy()
+		reason, message := "Synced", "Key is active"
+		if state.RotatedAt != nil {
+			obj.Status.LastRotatedAt = state.RotatedAt.DeepCopy()
+			reason, message = eventReasonRotated, "Key rotation committed in Secret"
+		}
 		obj.Status.LastSyncedAt = &metav1.Time{Time: now}
 		obj.Status.Phase = v1alpha1.PhaseActive
 		meta.SetStatusCondition(&obj.Status.Conditions, metav1.Condition{
 			Type:               "Ready",
 			Status:             metav1.ConditionTrue,
-			Reason:             eventReasonRotated,
-			Message:            "Key rotation committed in Secret",
+			Reason:             reason,
+			Message:            message,
 			LastTransitionTime: metav1.NewTime(now),
 		})
 	})
+}
+
+// statusIsCurrent prevents regenerating key material based on a lagging APIKey cache.
+func (r *APIKeyReconciler) statusIsCurrent(ctx context.Context, apiKey *v1alpha1.APIKey) (bool, error) {
+	if r.APIReader == nil {
+		return true, nil
+	}
+	var live v1alpha1.APIKey
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(apiKey), &live); err != nil {
+		return false, err
+	}
+	return live.ResourceVersion == apiKey.ResourceVersion, nil
 }
