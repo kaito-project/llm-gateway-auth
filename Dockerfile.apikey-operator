@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # ── Stage 1: Build ────────────────────────────────────────────────
-FROM mcr.microsoft.com/oss/go/microsoft/golang:1.27@sha256:e5c7cad1bddc821b5af5ac8a66808e97840c3ef6533317f8b70df8c38cf6b3cb AS builder
+FROM mcr.microsoft.com/oss/go/microsoft/golang:1.27@sha256:8875b91998693b21d3b844ef88aec8439c5a20c082f192d3166fbb45e3b357d3 AS builder
 WORKDIR /workspace
 
 # Cache module downloads separately from source.
@@ -18,7 +18,7 @@ RUN GOOS=linux go build \
 # Microsoft Go's crypto backend requires CGO, producing a dynamically-linked
 # binary that needs glibc at runtime. The "minimal" distroless image strips
 # glibc, so we use "base" (which includes glibc + libssl).
-FROM mcr.microsoft.com/azurelinux/distroless/base:3.0@sha256:84b96d08965f8a5ecd638076e9dc2e3e11ba306b980a6ab8882dd8110b08170a
+FROM mcr.microsoft.com/azurelinux/distroless/base:3.0@sha256:785a3d183fc52f45827cd2fcccdb629362a3df9126f45db637942e59130fef7b
 COPY --from=builder /out/apikey-operator /apikey-operator
 USER 65532:65532
 EXPOSE 8080 8081 9443
