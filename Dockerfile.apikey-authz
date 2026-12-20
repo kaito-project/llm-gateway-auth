@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # ── Stage 1: Build ────────────────────────────────────────────────
-FROM mcr.microsoft.com/oss/go/microsoft/golang:1.27@sha256:8875b91998693b21d3b844ef88aec8439c5a20c082f192d3166fbb45e3b357d3 AS builder
+FROM mcr.microsoft.com/oss/go/microsoft/golang:1.27@sha256:6a55dabb99c5a10028bb56f71fcb3e3d02f17117698351c85f66889d2306230e AS builder
 WORKDIR /workspace
 
 # Cache module downloads separately from source.
